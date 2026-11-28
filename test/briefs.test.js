@@ -13,7 +13,7 @@ process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_fake';
 
 const { createTestDb } = await import('./helpers/testdb.js');
 const { buildTestApp, call } = await import('./helpers/testapp.js');
-const { makeArtist, deliverStripeEvent, sessionCompletedEvent } = await import('./helpers/commerce.js');
+const { makeArtist, deliverStripeEvent, sessionCompletedEvent, TEST_SHIPPING_DETAILS } = await import('./helpers/commerce.js');
 
 let pool;
 let app;
@@ -223,8 +223,16 @@ test('the full commission loop: settle → start → deliver → revise → rede
   const order = accepted.json().order;
   const session = stripeState.sessions.at(-1).session;
 
-  // Settle the payment through the real webhook inbox.
-  await deliverStripeEvent(pool, sessionCompletedEvent(order, session.id, session.payment_intent));
+  // Settle the payment through the real webhook inbox. The brief
+  // declares a PHYSICAL deliverable, so the real completed session
+  // carries the collected shipping address (case 7: without it the
+  // order is paid but not fulfillable, and /start refuses).
+  await deliverStripeEvent(
+    pool,
+    sessionCompletedEvent(order, session.id, session.payment_intent, {
+      shippingDetails: TEST_SHIPPING_DETAILS,
+    }),
+  );
   const { rows: pay } = await pool.query('SELECT status FROM payments WHERE order_id = $1', [order.id]);
   assert.equal(pay[0].status, 'succeeded');
 
