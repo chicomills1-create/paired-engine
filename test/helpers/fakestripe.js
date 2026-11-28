@@ -13,18 +13,28 @@ export const stripeState = {
   stripeTransfers: [],
   stripeCharges: [],
   stripePayoutsByAccount: {},
+  // Case 7: sessions.retrieve fixtures, keyed by session id. Tests seed
+  // the session a capture retry should re-read.
+  retrievableSessions: {},
+  // Case 12: Stripe Tax reversal calls the engine made.
+  taxReversals: [],
   failNextSessionCreate: false,
   failNextTransfer: false,
+  failNextTaxReversal: false,
   sessionSeq: 0,
   transferSeq: 0,
+  taxReversalSeq: 0,
   reset() {
     this.sessions = [];
     this.transfers = [];
     this.stripeTransfers = [];
     this.stripeCharges = [];
     this.stripePayoutsByAccount = {};
+    this.retrievableSessions = {};
+    this.taxReversals = [];
     this.failNextSessionCreate = false;
     this.failNextTransfer = false;
+    this.failNextTaxReversal = false;
   },
 };
 
@@ -63,6 +73,28 @@ class FakeStripe {
         };
         stripeState.sessions.push({ session, params });
         return session;
+      },
+      retrieve: async (id) => {
+        const seeded = stripeState.retrievableSessions[id];
+        if (seeded) return seeded;
+        const created = stripeState.sessions.find((s) => s.session.id === id);
+        if (created) return created.session;
+        throw new Error(`fake stripe: no such session ${id}`);
+      },
+    },
+  };
+
+  tax = {
+    transactions: {
+      createReversal: async (id, params) => {
+        if (stripeState.failNextTaxReversal) {
+          stripeState.failNextTaxReversal = false;
+          throw new Error('fake stripe: tax reversal failed');
+        }
+        const n = ++stripeState.taxReversalSeq;
+        const reversal = { id: `taxrev_test_${n}`, original_transaction: id, ...params };
+        stripeState.taxReversals.push({ transactionId: id, params, reversal });
+        return reversal;
       },
     },
   };
