@@ -79,19 +79,45 @@ export function nextEventId(prefix = 'evt_test') {
   return `${prefix}_${++eventSeq}`;
 }
 
-/** The standard session-completed event for an order's checkout. */
-export function sessionCompletedEvent(order, sessionId, paymentIntentId) {
+/** A standard collected US shipping address, as Checkout returns it. */
+export const TEST_SHIPPING_DETAILS = {
+  name: 'Casey Collector',
+  address: {
+    line1: '1200 E Test Ave',
+    line2: 'Unit 4',
+    city: 'Phoenix',
+    state: 'AZ',
+    postal_code: '85004',
+    country: 'US',
+  },
+};
+
+/**
+ * The standard session-completed event for an order's checkout. A real
+ * completed session for a PHYSICAL listing always carries the shipping
+ * address Checkout collected (shipping_address_collection makes it
+ * mandatory), so the fixture does too (case 7); pass
+ * { shippingDetails: null } to model a session that yielded none, or
+ * an object to override the address.
+ */
+export function sessionCompletedEvent(order, sessionId, paymentIntentId, { shippingDetails } = {}) {
+  const object = {
+    id: sessionId,
+    payment_intent: paymentIntentId,
+    amount_total: order.priceCents,
+    currency: 'usd',
+    metadata: { order_id: order.id },
+  };
+  const details =
+    shippingDetails !== undefined
+      ? shippingDetails
+      : order.kind === 'physical'
+        ? TEST_SHIPPING_DETAILS
+        : null;
+  if (details) object.shipping_details = details;
   return {
     id: nextEventId('evt_completed'),
     type: 'checkout.session.completed',
-    data: {
-      object: {
-        id: sessionId,
-        payment_intent: paymentIntentId,
-        amount_total: order.priceCents,
-        currency: 'usd',
-        metadata: { order_id: order.id },
-      },
-    },
+    data: { object },
   };
 }

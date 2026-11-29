@@ -20,6 +20,7 @@ import {
   acceptFulfillment,
 } from '../lib/fulfillment.js';
 import { evaluateRelease } from '../lib/release.js';
+import { orderNeedsShippingAddress } from '../lib/shipping.js';
 
 function notFound(reply) {
   return reply.code(404).send({ error: { code: 'not_found', message: 'Order not found' } });
@@ -46,15 +47,71 @@ async function getOrder(pool, orderId) {
   return rows[0] || null;
 }
 
-export async function orderView(pool, order) {
-  const [{ rows: p }, { rows: f }, { rows: r }] = await Promise.all([
+/**
+ * The order read surface — and the case-7 access gate (verdict Q7-4).
+ *
+ * `viewer` says who is looking: { accountId, seat: 'buyer'|'artist'|'admin',
+ * audit?: boolean }. The shipping address block follows it exactly:
+ *   buyer  — the full address of their own order.
+ *   admin  — the full address, for operational purposes; when the
+ *            viewer carries audit:true (the single-order detail route)
+ *            the read leaves an audit_log row.
+ *   artist — destination REGION only (state + country, for planning)
+ *            until the order is FULFILLMENT_AUTHORIZED
+ *            (orders.fulfillment_authorized_at, admin-set); from that
+ *            milestone, the fulfillment fields the shipment needs.
+ *   none   — internal/other-surface callers (studio, briefs) get the
+ *            region-level shape: never street, unit, or phone.
+ * An unrelated account never reaches this function (orderFor 404s).
+ */
+export async function orderView(pool, order, viewer = null) {
+  const [{ rows: p }, { rows: f }, { rows: r }, { rows: sa }] = await Promise.all([
     pool.query('SELECT * FROM payments WHERE order_id = $1', [order.id]),
     pool.query('SELECT * FROM fulfillments WHERE order_id = $1', [order.id]),
     pool.query('SELECT * FROM releases WHERE order_id = $1', [order.id]),
+    pool.query('SELECT * FROM order_shipping_addresses WHERE order_id = $1', [order.id]),
   ]);
   const payment = p[0] || null;
   const fulfillment = f[0] || null;
   const release = r[0] || null;
+  const shipTo = sa[0] || null;
+
+  let shippingAddress = null;
+  let shippingDestination = null;
+  if (shipTo) {
+    shippingDestination = { state: shipTo.state, country: shipTo.country };
+    const isBuyer = Boolean(viewer) && viewer.accountId === order.buyer_account_id;
+    const isAdmin = Boolean(viewer) && viewer.seat === 'admin';
+    const isArtistAuthorized =
+      Boolean(viewer) &&
+      viewer.accountId === order.artist_account_id &&
+      Boolean(order.fulfillment_authorized_at);
+    if (isBuyer || isAdmin || isArtistAuthorized) {
+      shippingAddress = {
+        recipientName: shipTo.recipient_name,
+        line1: shipTo.address_line_1,
+        line2: shipTo.address_line_2,
+        city: shipTo.city,
+        state: shipTo.state,
+        postalCode: shipTo.postal_code,
+        country: shipTo.country,
+        phone: shipTo.phone,
+        capturedAt: shipTo.captured_at,
+      };
+      if (isAdmin && viewer.audit) {
+        await pool.query(
+          `INSERT INTO audit_log (actor_account_id, action, target, reason, meta)
+           VALUES ($1, 'order.shipping_address_read', $2, $3, $4)`,
+          [
+            viewer.accountId,
+            `order:${order.id}`,
+            'admin read of the order shipping address',
+            JSON.stringify({ via: 'order_detail' }),
+          ],
+        );
+      }
+    }
+  }
   return {
     id: order.id,
     buyerAccountId: order.buyer_account_id,
@@ -92,6 +149,15 @@ export async function orderView(pool, order) {
           acceptedAt: fulfillment.accepted_at,
           acceptanceSource: fulfillment.acceptance_source,
           downloads: fulfillment.downloads,
+          // Case 7 (verdict Q7-1/Q7-2/Q7-4): whether the delivery
+          // destination is on file, the exception state when it is
+          // not, the authorization milestone, and the gated address
+          // itself (see the viewer rules above orderView).
+          shippingCaptured: Boolean(order.shipping_captured_at),
+          fulfillmentDataState: order.fulfillment_data_state || 'ok',
+          fulfillmentAuthorized: Boolean(order.fulfillment_authorized_at),
+          shippingDestination,
+          shippingAddress,
         }
       : null,
     // Transfer and payout are SEPARATE statuses (M0) — always both.
@@ -154,8 +220,9 @@ export function registerOrdersRoutes(app, pool) {
       'SELECT * FROM orders WHERE buyer_account_id = $1 ORDER BY created_at DESC',
       [req.account.id],
     );
+    const viewer = { accountId: req.account.id, seat: 'buyer' };
     const orders = [];
-    for (const row of rows) orders.push(await orderView(pool, row));
+    for (const row of rows) orders.push(await orderView(pool, row, viewer));
     return { orders };
   });
 
@@ -165,8 +232,9 @@ export function registerOrdersRoutes(app, pool) {
       'SELECT * FROM orders WHERE artist_account_id = $1 ORDER BY created_at DESC',
       [req.account.id],
     );
+    const viewer = { accountId: req.account.id, seat: 'artist' };
     const orders = [];
-    for (const row of rows) orders.push(await orderView(pool, row));
+    for (const row of rows) orders.push(await orderView(pool, row, viewer));
     return { orders };
   });
 
@@ -174,7 +242,13 @@ export function registerOrdersRoutes(app, pool) {
   app.get('/v1/orders/:id', { preHandler: auth }, async (req, reply) => {
     const order = await orderFor(pool, req, req.params.id, 'any');
     if (!order) return notFound(reply);
-    return { order: await orderView(pool, order) };
+    const viewer = isAdmin(req)
+      ? { accountId: req.account.id, seat: 'admin', audit: true }
+      : {
+          accountId: req.account.id,
+          seat: order.buyer_account_id === req.account.id ? 'buyer' : 'artist',
+        };
+    return { order: await orderView(pool, order, viewer) };
   });
 
   // --- Fulfillment actions -------------------------------------------------
@@ -333,6 +407,48 @@ export function registerOrdersRoutes(app, pool) {
       } catch (err) {
         return sendErr(reply, err);
       }
+    },
+  );
+
+  // POST /v1/admin/orders/:id/authorize-fulfillment — the
+  // FULFILLMENT_AUTHORIZED milestone (case 7, verdict Q7-4): the
+  // moment ops confirms the order's business criteria for fulfillment
+  // are met, and the artist seat may read the shipping address. An
+  // order that needs an address cannot be authorized without one on
+  // file — authorization never substitutes for capture. Reason is
+  // mandatory and audited, like every admin money-adjacent action.
+  app.post(
+    '/v1/admin/orders/:id/authorize-fulfillment',
+    { preHandler: [auth, admin] },
+    async (req, reply) => {
+      const order = await getOrder(pool, req.params.id);
+      if (!order) return notFound(reply);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (!reason) return badRequest(reply, 'A reason is required for fulfillment authorization (it is written to the audit log)');
+      if ((await orderNeedsShippingAddress(pool, order)) && !order.shipping_captured_at) {
+        return reply.code(409).send({
+          error: {
+            code: 'fulfillment_data_required',
+            message: 'This order has no captured shipping address — fulfillment cannot be authorized until the delivery destination is on file',
+          },
+        });
+      }
+      await pool.query(
+        `UPDATE orders SET fulfillment_authorized_at = COALESCE(fulfillment_authorized_at, now()), updated_at = now()
+          WHERE id = $1`,
+        [order.id],
+      );
+      await pool.query(
+        `INSERT INTO audit_log (actor_account_id, action, target, reason, meta)
+         VALUES ($1, 'order.fulfillment_authorized', $2, $3, '{}'::jsonb)`,
+        [req.account.id, `order:${order.id}`, reason],
+      );
+      return {
+        order: await orderView(pool, await getOrder(pool, order.id), {
+          accountId: req.account.id,
+          seat: 'admin',
+        }),
+      };
     },
   );
 

@@ -23,10 +23,18 @@
 // 'no_payment_required'); an 'unpaid' completion records the payment
 // intent and waits. payment_intent.succeeded settles on its own (the
 // event IS the verified payment).
+//
+// Proof cases 7 + 12 (verdict 2026-11-28): the session deliveries also
+// CAPTURE the shipping address Checkout collected (src/lib/shipping.js
+// — PAID ≠ READY TO FULFILL), and the refund / lost-dispute handlers
+// reverse the recorded tax through the shared append-only service
+// (src/lib/taxReversals.js — tax_cents itself is never mutated).
 import { transitionInventory } from './inventory.js';
 import { appendLedger } from './ledger.js';
 import { applyOrderCancel } from './checkout.js';
 import { sessionTaxCents } from './tax.js';
+import { captureShippingAddress } from './shipping.js';
+import { reverseTaxForPayment, convergeTaxReversal } from './taxReversals.js';
 
 const TRANSFERRED_STATES = ['created', 'paid', 'manual_recorded'];
 
@@ -85,6 +93,19 @@ async function settlePayment(
   order,
   { paymentIntentId = null, chargeId = null, taxCents = null } = {},
 ) {
+  // Case 12 ordering hazard (build spec §2.2 step 4): if THIS delivery
+  // records the tax figure on a payment that already carries money-back
+  // state, the refund/dispute paths had to defer their tax reversal
+  // (tax was NULL at their moment). Remember the pre-delivery figure so
+  // the convergence hook can settle the account when the tax lands.
+  const priorPayment = await findPayment(client, { orderId: order.id });
+  const taxNewlyRecorded =
+    taxCents !== null && priorPayment && !Number.isInteger(priorPayment.tax_cents);
+  const convergeTaxIfNeeded = async () => {
+    if (!taxNewlyRecorded) return;
+    const fresh = await findPayment(client, { orderId: order.id });
+    if (fresh) await convergeTaxReversal(client, fresh);
+  };
   const { rows } = await client.query(
     `UPDATE payments
         SET status = 'succeeded',
@@ -110,6 +131,7 @@ async function settlePayment(
         WHERE order_id = $1`,
       [order.id, paymentIntentId, chargeId, taxCents],
     );
+    await convergeTaxIfNeeded();
     return false;
   }
 
@@ -208,6 +230,7 @@ async function settlePayment(
     stripeObjectId: chargeId || paymentIntentId,
     idempotencyKey: `platform_fee:${order.id}`,
   });
+  await convergeTaxIfNeeded();
   return true;
 }
 
@@ -269,7 +292,7 @@ async function applyDisputeCreated(client, dispute) {
   }
 }
 
-async function applyDisputeClosed(client, dispute) {
+async function applyDisputeClosed(client, dispute, eventId = null) {
   const payment = await findPayment(client, {
     chargeId: dispute.charge || null,
     paymentIntentId: dispute.payment_intent || null,
@@ -282,6 +305,28 @@ async function applyDisputeClosed(client, dispute) {
   );
   const order = await getOrder(client, payment.order_id);
   if (!order) return;
+  if (!won) {
+    // Case 12 (verdict Q12-3): a LOST dispute pulled the tax-inclusive
+    // money back exactly as a refund does — the shared reversal service
+    // appends the tax reversal in BOTH branches below (pre-transfer
+    // refund outcome and post-transfer recovery case alike: the tax
+    // money left either way). The refunded-equivalent is the max()
+    // figure so a payment that was already partially refunded
+    // converges on one cumulative target instead of stacking. A WON
+    // dispute reverses nothing — the money never left.
+    const disputeAmount = Number.isInteger(dispute.amount)
+      ? dispute.amount
+      : payment.amount_cents + (payment.tax_cents || 0);
+    await reverseTaxForPayment(client, {
+      payment,
+      eventType: 'dispute_lost',
+      chargeId: dispute.charge || null,
+      disputeId: dispute.id,
+      eventId,
+      refundedEquivalentCents: Math.max(payment.refunded_cents || 0, disputeAmount),
+      reason: dispute.reason || null,
+    });
+  }
   if (won) {
     await client.query(
       `UPDATE releases SET state = 'awaiting_conditions', updated_at = now()
@@ -313,7 +358,7 @@ async function applyDisputeClosed(client, dispute) {
   }
 }
 
-async function applyChargeRefunded(client, charge) {
+async function applyChargeRefunded(client, charge, eventId = null) {
   const payment = await findPayment(client, {
     chargeId: charge.id || null,
     paymentIntentId: charge.payment_intent || null,
@@ -330,6 +375,19 @@ async function applyChargeRefunded(client, charge) {
       WHERE id = $1`,
     [payment.id, refunded, full],
   );
+  // Case 12 (verdict Q12-1…Q12-3): reverse the recorded tax through the
+  // shared append-only service — same cumulative shape as the refund
+  // itself, so a duplicate delivery (same cumulative figure) never
+  // reaches here, and a twin event's delta computes to zero. When
+  // tax_cents is not yet recorded the service defers; the settlement
+  // convergence hook in settlePayment settles it when the tax lands.
+  const taxReversal = await reverseTaxForPayment(client, {
+    payment,
+    eventType: 'refund',
+    chargeId: charge.id || null,
+    eventId,
+    refundedEquivalentCents: refunded,
+  });
   await appendLedger(client, {
     orderId: payment.order_id,
     accountId: null,
@@ -338,7 +396,11 @@ async function applyChargeRefunded(client, charge) {
     currency: payment.currency,
     stripeObjectId: charge.id,
     idempotencyKey: `refund:${charge.id}:${refunded}`,
-    meta: { totalRefundedCents: refunded },
+    meta: {
+      totalRefundedCents: refunded,
+      taxReversedCents: taxReversal.reversedCents,
+      taxReversalDeferred: taxReversal.deferred || undefined,
+    },
   });
   if (!full) return;
   const order = await getOrder(client, payment.order_id);
@@ -411,6 +473,13 @@ export async function applyStripeEvent(client, event) {
     case 'checkout.session.completed': {
       const order = await findOrderForSession(client, obj);
       if (!order) return; // not an engine checkout (e.g. a membership link)
+      // Case 7 (verdict Q7-2): capture the shipping address the session
+      // carries BEFORE the unpaid branch splits — the buyer entered it
+      // at checkout either way, and an async physical order must not
+      // sit address-less while its payment is pending (build spec
+      // §1.1 wrinkle 1). Presence-driven and idempotent: a session
+      // without details stores nothing; a redelivery changes nothing.
+      await captureShippingAddress(client, order, obj);
       if (obj.payment_status === 'unpaid') {
         // Checkout finished but the money has NOT landed (delayed
         // payment method). Record the intent so the async outcome
@@ -446,6 +515,10 @@ export async function applyStripeEvent(client, event) {
       // The delayed payment landed — NOW the order settles.
       const order = await findOrderForSession(client, obj);
       if (!order) return;
+      // Case 7: the async twin carries the same session payload —
+      // capture again (idempotent) in case the completion delivery
+      // was the one that went missing.
+      await captureShippingAddress(client, order, obj);
       await settlePayment(client, order, {
         paymentIntentId: obj.payment_intent || null,
         taxCents: sessionTaxCents(obj),
@@ -483,10 +556,10 @@ export async function applyStripeEvent(client, event) {
       await applyDisputeCreated(client, obj);
       return;
     case 'charge.dispute.closed':
-      await applyDisputeClosed(client, obj);
+      await applyDisputeClosed(client, obj, event?.id || null);
       return;
     case 'charge.refunded':
-      await applyChargeRefunded(client, obj);
+      await applyChargeRefunded(client, obj, event?.id || null);
       return;
     case 'transfer.created':
     case 'transfer.paid': {

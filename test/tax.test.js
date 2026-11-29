@@ -194,6 +194,9 @@ test('settlement with tax: transfer is price × keep-rate, tax recorded, splits 
   const session = stripeState.sessions.at(-1).session;
 
   // The buyer paid price + tax (tax-exclusive): $200.00 + $11.00 tax.
+  // Case 7: the completed physical session carries the collected
+  // shipping address, and settlement now persists it (the splits and
+  // tax assertions below are unchanged).
   await deliverStripeEvent(pool, {
     id: nextEventId('evt_tax_completed'),
     type: 'checkout.session.completed',
@@ -206,6 +209,17 @@ test('settlement with tax: transfer is price × keep-rate, tax recorded, splits 
         total_details: { amount_tax: 1100 },
         currency: 'usd',
         metadata: { order_id: order.id },
+        shipping_details: {
+          name: 'Tax Buyer Nine',
+          address: {
+            line1: '44 W Monroe St',
+            line2: null,
+            city: 'Phoenix',
+            state: 'AZ',
+            postal_code: '85003',
+            country: 'US',
+          },
+        },
       },
     },
   });
@@ -214,6 +228,22 @@ test('settlement with tax: transfer is price × keep-rate, tax recorded, splits 
   assert.equal(pay[0].status, 'succeeded');
   assert.equal(pay[0].amount_cents, 20000);
   assert.equal(pay[0].tax_cents, 1100);
+
+  // Case 7: the address landed on its own order-scoped record, and the
+  // order carries the capture indicator.
+  const { rows: addr } = await pool.query(
+    'SELECT * FROM order_shipping_addresses WHERE order_id = $1',
+    [order.id],
+  );
+  assert.equal(addr.length, 1);
+  assert.equal(addr[0].recipient_name, 'Tax Buyer Nine');
+  assert.equal(addr[0].address_line_1, '44 W Monroe St');
+  assert.equal(addr[0].city, 'Phoenix');
+  assert.equal(addr[0].state, 'AZ');
+  assert.equal(addr[0].postal_code, '85003');
+  assert.equal(addr[0].country, 'US');
+  const { rows: ord } = await pool.query('SELECT shipping_captured_at FROM orders WHERE id = $1', [order.id]);
+  assert.ok(ord[0].shipping_captured_at);
 
   // The ledger accruals are the fee snapshot of the PRICE — the tax
   // never enters the split (solo 8%: artist $184, platform $16).

@@ -14,6 +14,15 @@
 // transition is a guarded, locked update and leaves an evidence event —
 // the release engine reads delivery evidence from here, never from a
 // display.
+//
+// Case 7 gate (verdict 2026-11-28): PAID ≠ READY TO FULFILL. The two
+// transitions that BEGIN physical fulfillment — shipFulfillment
+// (physical) and startCommission (commission) — first assert a
+// captured shipping address for orders that need one
+// (src/lib/shipping.js assertFulfillmentDataReady). An order whose
+// checkout never yielded its address cannot move, however paid it is.
+import { assertFulfillmentDataReady } from './shipping.js';
+
 export const ACCEPTANCE_WINDOW_DAYS = 7;
 
 const FLOWS = Object.freeze({
@@ -162,6 +171,7 @@ function deliveredFields(evidence) {
 
 /** Physical: the artist ships, with carrier + tracking (M0 obligation). */
 export async function shipFulfillment(pool, { orderId, actorId, carrier, trackingNumber }) {
+  await assertFulfillmentDataReady(pool, orderId);
   return transitionFulfillment(pool, {
     orderId,
     to: 'shipped',
@@ -249,6 +259,7 @@ export async function logDownload(pool, { orderId, actorId }) {
 
 /** Commission: the artist begins work. */
 export async function startCommission(pool, { orderId, actorId }) {
+  await assertFulfillmentDataReady(pool, orderId);
   return transitionFulfillment(pool, { orderId, to: 'in_progress', actorId, event: 'started' });
 }
 

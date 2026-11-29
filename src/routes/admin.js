@@ -146,7 +146,8 @@ export function registerAdminRoutes(app, pool) {
         )
       : await pool.query('SELECT * FROM orders ORDER BY created_at DESC LIMIT $1', [limit]);
     const orders = [];
-    for (const o of rows) orders.push(await orderView(pool, o));
+    const viewer = { accountId: req.account.id, seat: 'admin' };
+    for (const o of rows) orders.push(await orderView(pool, o, viewer));
     return { orders };
   });
 

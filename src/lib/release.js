@@ -26,6 +26,8 @@
 import { appendLedger } from './ledger.js';
 import { expireStaleReservations } from './checkout.js';
 import { sweepAcceptanceWindows } from './fulfillment.js';
+import { retryShippingCaptures } from './shipping.js';
+import { processPendingStripeTaxReversals } from './taxReversals.js';
 
 export async function getOrCreateRelease(db, orderId) {
   await db.query(
@@ -289,6 +291,14 @@ export async function evaluateRelease(pool, stripe, orderId, { actorId = null, o
 export async function runCommerceSweeps(pool, stripe) {
   const expiredReservations = await expireStaleReservations(pool);
   const acceptedOrderIds = await sweepAcceptanceWindows(pool);
+  // Proof cases 7 + 12 (verdict 2026-11-28): the money-integrity legs
+  // ride the same sweep — shipping-capture retries for orders stuck in
+  // FULFILLMENT_DATA_REQUIRED (case 7), and the external Stripe Tax
+  // reversal leg for tax-reversal entries with a linked transaction
+  // (case 12). Both record their failures durably (exception state /
+  // exception queue), never silently.
+  const shippingRetries = await retryShippingCaptures(pool, stripe);
+  const taxReversalsExternal = await processPendingStripeTaxReversals(pool, stripe);
   const { rows } = await pool.query(
     `SELECT o.id FROM orders o
        JOIN releases r ON r.order_id = o.id
@@ -309,5 +319,7 @@ export async function runCommerceSweeps(pool, stripe) {
     windowsAccepted: acceptedOrderIds.length,
     releasesAttempted: rows.length,
     transfersCompleted,
+    shippingRetries,
+    taxReversalsExternal,
   };
 }
