@@ -126,6 +126,41 @@ export function registerFoundingRoutes(app, pool) {
             error: { code: 'already_decided', message: `Application is already ${application.status}` },
           });
         }
+        // v96 (C-25) invalid-combination guard, checked BEFORE any
+        // write in this transaction: a decision recorded against an
+        // application whose intake record is already CLOSED would
+        // manufacture a decided-after-the-fact state — the exact
+        // silent contradiction the verdict forbids ("Invalid
+        // combinations (CLOSED + pending decision) must be rejected
+        // or reconciled, never silently displayed"). The close stands;
+        // the decision does not happen.
+        const foundingIntakeEarly = await intakeForCanonical(client, 'founding_applications', applicationId);
+        if (foundingIntakeEarly && foundingIntakeEarly.status === 'CLOSED') {
+          await client.query('ROLLBACK');
+          return reply.code(409).send({
+            error: {
+              code: 'application_closed',
+              message: 'This application is closed on the intake record — a founding decision can no longer be recorded for it',
+            },
+          });
+        }
+        if (
+          foundingIntakeEarly &&
+          ['APPROVED', 'DECLINED'].includes(foundingIntakeEarly.status) &&
+          foundingIntakeEarly.status !== (decision === 'approved' ? 'APPROVED' : 'DECLINED')
+        ) {
+          // Defensive: the intake side already carries the opposite
+          // decision (only reachable on a record written before the
+          // v96 guards). Refuse rather than let the two lifecycles
+          // settle into opposite terminal states.
+          await client.query('ROLLBACK');
+          return reply.code(409).send({
+            error: {
+              code: 'intake_decision_conflict',
+              message: `The intake record already shows this application as ${foundingIntakeEarly.status.toLowerCase()} — the records must be reconciled before a different decision can be recorded`,
+            },
+          });
+        }
 
         let seatNo = null;
         if (decision === 'approved') {
@@ -201,6 +236,10 @@ export function registerFoundingRoutes(app, pool) {
             actorType: 'ops',
             actorAccountId: req.account.id,
             note: reasonText.slice(0, 1000),
+            // This call IS the cohort decision act — the one caller
+            // allowed to move a founding intake to a decided state
+            // (see the v96 guard in transitionIntake).
+            foundingDecision: true,
           });
         }
         await client.query(

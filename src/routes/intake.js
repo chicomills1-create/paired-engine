@@ -461,6 +461,11 @@ export function registerIntakeRoutes(app, pool) {
         actorType: 'ops',
         actorAccountId: req.account.id,
         note: reason,
+        // v96: a generic transition into CLOSED is a closure like any
+        // other — the gated reason becomes the recorded closure
+        // reason (transitionIntake requires it and stamps
+        // closed_by / closed_at on the record).
+        closeReason: to === 'CLOSED' ? reason : undefined,
       });
       return { submission: deskSubmissionView(submission) };
     });
