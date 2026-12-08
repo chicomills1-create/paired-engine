@@ -369,11 +369,27 @@ export async function transitionIntake(client, {
   actionNote = undefined,
   closeReason = undefined,
   force = false,
+  foundingDecision = false,
 }) {
   const { rows } = await client.query('SELECT * FROM intake_submissions WHERE id = $1 FOR UPDATE', [id]);
   if (!rows.length) throw intakeError(404, 'not_found', 'Submission not found');
   const sub = rows[0];
   if (sub.status === to) return { submission: sub, unchanged: true };
+  // v96 (C-25): a cohort decision exists only as the act of the
+  // founding decide endpoint (seat claim + audit + the intake mirror,
+  // one transaction). A bare intake move of a founding record to a
+  // decided state would leave the canonical application pending
+  // behind a decided intake — the mirror image of the C-25 defect —
+  // so it is refused categorically, before the state machine is even
+  // consulted (RECEIVED → APPROVED is also machine-illegal; the named
+  // guard is the truer answer either way).
+  if (sub.type === 'founding' && (to === 'APPROVED' || to === 'DECLINED') && !foundingDecision) {
+    throw intakeError(
+      409,
+      'founding_decision_required',
+      'A founding application is decided only through the founding decision endpoint, never by an intake status move',
+    );
+  }
   const machine = transitionsFor(sub.type);
   const legal = (machine[sub.status] || []).includes(to);
   if (!legal && !force) {
@@ -383,14 +399,74 @@ export async function transitionIntake(client, {
       `A ${sub.type} submission in state ${sub.status} cannot move to ${to}`,
     );
   }
+  // v96 closure record: a move to CLOSED is complete only with its
+  // reason, its actor and its timestamp, written on the record itself
+  // in this same update (migration 0013) — not merely on the event
+  // trail. Enforced here so every close path carries it. Checked
+  // before the state guards below: a malformed close (no reason) is a
+  // 400 regardless of the record's state.
+  let closureReason = null;
+  if (to === 'CLOSED') {
+    closureReason = typeof closeReason === 'string' ? closeReason.trim() : '';
+    if (!closureReason) {
+      throw intakeError(
+        400,
+        'closure_reason_required',
+        'Closing a submission requires a closure reason (it is recorded on the record and shown to the customer)',
+      );
+    }
+  }
+  // v96 (C-25, REVIEW-VERDICT-V96-2026-12-06): the founding lifecycle
+  // guards. The intake record owns the customer-facing status and the
+  // founding_applications row owns the cohort decision; the two must
+  // never silently contradict. These checks run on EVERY write path
+  // through this function (Desk transition, Desk close, brief cancel,
+  // the founding decision mirror), so no caller can reopen the
+  // divergence by forgetting a route-level check.
+  if (sub.type === 'founding' && sub.canonical_id) {
+    if (to === 'CLOSED' && !force) {
+      const { rows: canon } = await client.query(
+        'SELECT status FROM founding_applications WHERE id = $1',
+        [sub.canonical_id],
+      );
+      if (canon.length && canon[0].status === 'pending') {
+        // REJECT, do not reconcile (verdict: invalid combinations
+        // "must be rejected or reconciled"): reconciling here would
+        // mean inventing a cohort decision nobody made — the only
+        // canonical states are pending/approved/rejected, and stamping
+        // 'rejected' from a bookkeeping close is exactly the fiction
+        // the verdict forbids ("CLOSED must mean the application
+        // intake has actually been closed, not that an internal
+        // bookkeeping task ended"). Ops decides first (the decide
+        // endpoint moves the intake to APPROVED/DECLINED in the same
+        // transaction); APPROVED/DECLINED → CLOSED is then legal.
+        throw intakeError(
+          409,
+          'founding_decision_pending',
+          'This founding application still has a pending cohort decision — record the decision first, then close',
+        );
+      }
+    }
+  }
   const { rows: updated } = await client.query(
     `UPDATE intake_submissions
         SET status = $2,
             action_note = CASE WHEN $3::boolean THEN $4 ELSE action_note END,
             close_reason = CASE WHEN $5::boolean THEN $6 ELSE close_reason END,
+            closed_by = CASE WHEN $7::boolean THEN $8 ELSE closed_by END,
+            closed_at = CASE WHEN $7::boolean THEN now() ELSE closed_at END,
             updated_at = now()
       WHERE id = $1 RETURNING *`,
-    [id, to, actionNote !== undefined, actionNote, closeReason !== undefined, closeReason],
+    [
+      id,
+      to,
+      actionNote !== undefined,
+      actionNote,
+      to === 'CLOSED',
+      closureReason,
+      to === 'CLOSED',
+      actorAccountId,
+    ],
   );
   await client.query(
     `INSERT INTO intake_events (submission_id, actor_type, actor_account_id, kind, from_status, to_status, note)
@@ -427,6 +503,14 @@ export function submissionView(row) {
     receivedAt: row.created_at,
     updatedAt: row.updated_at,
     actionNote: row.status === 'ACTION_REQUIRED' ? row.action_note : null,
+    // v96 (C-25): the closure record rides the customer view — when an
+    // application is CLOSED, its owner can see why it was closed, who
+    // closed it and when (verdict: "CLOSED requires a recorded reason
+    // and actor; the account application detail should expose the
+    // closure reason where appropriate"). Null unless CLOSED.
+    closeReason: row.status === 'CLOSED' ? row.close_reason || null : null,
+    closedBy: row.status === 'CLOSED' ? row.closed_by || null : null,
+    closedAt: row.status === 'CLOSED' ? row.closed_at || null : null,
     payload: row.payload,
     canonicalId: row.canonical_id,
     legacy: row.is_legacy === true,
@@ -452,6 +536,8 @@ export function deskSubmissionView(row) {
     assignedTo: row.assigned_to,
     actionNote: row.action_note,
     closeReason: row.close_reason,
+    closedBy: row.closed_by || null,
+    closedAt: row.closed_at || null,
     legacy: row.is_legacy === true,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
