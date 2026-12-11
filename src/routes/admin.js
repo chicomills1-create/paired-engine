@@ -7,6 +7,7 @@
 // codes (the M2 rule: a proof code is visible to its artist alone, and
 // the decide endpoint never echoes it either).
 import { requireAuth, requireRole } from '../auth.js';
+import { statusLabelFor } from '../lib/intake.js';
 import { orderView } from './orders.js';
 import { reportView } from './room.js';
 
@@ -31,6 +32,35 @@ async function audit(pool, actorId, action, target, reason, meta = {}) {
      VALUES ($1, $2, $3, $4, $5)`,
     [actorId, action, target, reason, JSON.stringify(meta)],
   );
+}
+
+/**
+ * v99 (C-27, REVIEW-VERDICT-V99-2026-12-11 Q8): the intake lifecycle
+ * view carried on each founding application in
+ * GET /v1/admin/founding/applications. The intake record remains
+ * authoritative — these fields are read from it at response time,
+ * never duplicated onto the founding record. Field names mirror
+ * deskSubmissionView (src/lib/intake.js); statusLabel is the engine's
+ * own STATUS_LABELS value for the record's status (via
+ * statusLabelFor, the same resolver the Desk views use). closedBy
+ * carries the real closing account id — this is an authorized admin
+ * API; humanizing it for display is the site's job. A founding
+ * application with NO intake record carries `intake: null` (never a
+ * partially-filled object), so the site can distinguish "no intake
+ * record" from "intake data present".
+ */
+function foundingIntakeView(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    reference: row.reference,
+    status: row.status,
+    statusLabel: statusLabelFor(row.type, row.status),
+    actionNote: row.action_note ?? null,
+    closeReason: row.close_reason ?? null,
+    closedBy: row.closed_by ?? null,
+    closedAt: row.closed_at ?? null,
+  };
 }
 
 function exceptionView(row) {
@@ -116,6 +146,26 @@ export function registerAdminRoutes(app, pool) {
     const { rows: countRows } = await pool.query(
       'SELECT count(*)::int AS claimed FROM founding_seats WHERE account_id IS NOT NULL',
     );
+    // v99 (C-27, verdict Q8): join each application to its intake
+    // record via the existing canonical key — applications[].id is
+    // intake_submissions.canonical_id for canonical_table
+    // 'founding_applications' (the same key intakeForCanonical uses).
+    // One batch read for the whole page, first record wins (matching
+    // intakeForCanonical); no lifecycle is created or changed here.
+    const intakeByCanonicalId = new Map();
+    if (rows.length) {
+      const { rows: intakeRows } = await pool.query(
+        `SELECT * FROM intake_submissions
+          WHERE canonical_table = 'founding_applications'
+            AND canonical_id = ANY($1)`,
+        [rows.map((r) => r.id)],
+      );
+      for (const intakeRow of intakeRows) {
+        if (!intakeByCanonicalId.has(intakeRow.canonical_id)) {
+          intakeByCanonicalId.set(intakeRow.canonical_id, intakeRow);
+        }
+      }
+    }
     return {
       applications: rows.map((r) => ({
         id: r.id,
@@ -127,6 +177,7 @@ export function registerAdminRoutes(app, pool) {
         seatNo: r.seat_no,
         decidedAt: r.decided_at,
         createdAt: r.created_at,
+        intake: foundingIntakeView(intakeByCanonicalId.get(r.id) || null),
       })),
       seatsClaimed: countRows[0].claimed,
       seatsTotal: 100,
